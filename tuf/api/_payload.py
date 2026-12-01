@@ -27,7 +27,7 @@ from securesystemslib.signer import Key, Signature
 from tuf.api.exceptions import LengthOrHashMismatchError, UnsignedMetadataError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
 _ROOT = "root"
 _SNAPSHOT = "snapshot"
@@ -39,10 +39,443 @@ _TIMESTAMP = "timestamp"
 SPECIFICATION_VERSION = ["1", "0", "31"]
 TOP_LEVEL_ROLE_NAMES = {_ROOT, _TIMESTAMP, _SNAPSHOT, _TARGETS}
 
+# Characters allowed in a target path segment (in addition to '/' as the
+# separator between segments).
+_PATH_SEGMENT_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyz0123456789._-"
+)
+# Pattern segments may additionally contain glob wildcards.
+_PATTERN_SEGMENT_CHARS = _PATH_SEGMENT_CHARS | frozenset("*?")
+
 logger = logging.getLogger(__name__)
 
 # T is a Generic type constraint for container payloads
 T = TypeVar("T", "Root", "Timestamp", "Snapshot", "Targets")
+
+
+def _validate_target_path(target_path: str) -> None:
+    """Validate that ``target_path`` is a canonical target path.
+
+    A target path consists of non-empty segments joined by "/". Every segment
+    contains only lowercase ASCII letters, digits, ".", "_" or "-" and no
+    segment is "." or "..".
+    """
+    segments = target_path.split("/")
+    if not segments or any(
+        not segment
+        or segment in (".", "..")
+        or any(char not in _PATH_SEGMENT_CHARS for char in segment)
+        for segment in segments
+    ):
+        raise ValueError(f"Invalid target path {target_path!r}")
+
+
+def _validate_path_pattern(pattern: str) -> None:
+    """Validate a glob path pattern.
+
+    A pattern has the same segment structure as a target path. In addition to
+    the target path characters, pattern segments may contain "*" (matching
+    zero or more characters inside a segment) and "?" (matching exactly one
+    character). Segments "." and ".." are not valid (they are not valid target
+    path segments).
+    """
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError(f"Invalid path pattern {pattern!r}")
+
+    segments = pattern.split("/")
+    if any(
+        not segment
+        or segment in (".", "..")
+        or any(char not in _PATTERN_SEGMENT_CHARS for char in segment)
+        for segment in segments
+    ):
+        raise ValueError(f"Invalid path pattern {pattern!r}")
+
+
+def _pattern_matches_path(target_path: str, pattern: str) -> bool:
+    """Return whether ``target_path`` matches the glob ``pattern``.
+
+    Matching is segment based: "/" is a literal separator and wildcards do not
+    cross segment boundaries.
+    """
+    target_parts = target_path.split("/")
+    pattern_parts = pattern.split("/")
+    if len(target_parts) != len(pattern_parts):
+        return False
+
+    return all(
+        fnmatch.fnmatchcase(target_part, pattern_part)
+        for target_part, pattern_part in zip(target_parts, pattern_parts)
+    )
+
+
+class _SegmentGlob:
+    """Deterministic matcher for a single segment glob pattern.
+
+    The pattern may contain literals (from the target path character set),
+    "*" (zero or more arbitrary segment characters) and "?" (exactly one
+    arbitrary segment character). A non-deterministic automaton is converted
+    into a deterministic one using subset construction: each DFA state is the
+    set of NFA states reachable with the consumed segment prefix.
+    """
+
+    def __init__(self, pattern: str) -> None:
+        self._pattern = pattern
+        self._transitions: dict[
+            tuple[frozenset[int], str], frozenset[int]
+        ] = {}
+
+    @property
+    def start(self) -> frozenset[int]:
+        """The start DFA state.
+
+        Leading "*" tokens match zero characters, so their following NFA
+        states are reachable without consuming input.
+        """
+        states = {0}
+        changed = True
+        while changed:
+            changed = False
+            for state in list(states):
+                if (
+                    state < len(self._pattern)
+                    and self._pattern[state] == "*"
+                    and state + 1 not in states
+                ):
+                    states.add(state + 1)
+                    changed = True
+        return frozenset(states)
+
+    def _nfa_step(
+        self, states: frozenset[int], char: str
+    ) -> frozenset[int]:
+        """Return the NFA states reachable from ``states`` by consuming
+        ``char``.
+        """
+        next_states: set[int] = set()
+        for state in states:
+            if state >= len(self._pattern):
+                continue
+
+            symbol = self._pattern[state]
+            if symbol == "*":
+                # "*" matches zero characters (stay in the same state) or
+                # one more character (move past the "*").
+                next_states.add(state)
+                next_states.add(state + 1)
+            elif symbol in ("?", char):
+                next_states.add(state + 1)
+
+        # Resolve the zero-character "*" transitions until a fixed point so
+        # that a "*" can keep matching further characters.
+        changed = True
+        while changed:
+            changed = False
+            for state in list(next_states):
+                if (
+                    state < len(self._pattern)
+                    and self._pattern[state] == "*"
+                    and state + 1 not in next_states
+                ):
+                    next_states.add(state + 1)
+                    changed = True
+
+        return frozenset(next_states)
+
+    def transition(
+        self, states: frozenset[int], char: str
+    ) -> frozenset[int]:
+        """Return the DFA state reached from DFA state ``states`` on
+        ``char``.
+        """
+        key = (states, char)
+        if key not in self._transitions:
+            self._transitions[key] = self._nfa_step(states, char)
+        return self._transitions[key]
+
+    def accepts(self, states: frozenset[int]) -> bool:
+        return len(self._pattern) in states
+
+
+def _segment_alphabet(patterns: Sequence[str]) -> list[str]:
+    """Return a reduced segment alphabet covering all match distinctions.
+
+    The alphabet contains every literal character used in any of the segment
+    patterns plus, if available, one character that none of the patterns use.
+    Any two characters that are not in the reduced alphabet are
+    indistinguishable to the given patterns. The returned alphabet is ASCII
+    ordered so that BFS produces lexicographically ordered witnesses.
+    """
+    used = {
+        char
+        for pattern in patterns
+        for char in pattern
+        if char not in ("*", "?", "/")
+    }
+    other = next(
+        (char for char in sorted(_PATH_SEGMENT_CHARS) if char not in used),
+        None,
+    )
+    if other is not None:
+        used.add(other)
+    return sorted(used)
+
+
+def _route_from_signature(
+    roles: list[DelegatedRole],
+    patterns: list[str],
+    signature: tuple[bool, ...],
+) -> tuple[tuple[str, bool], ...]:
+    """Reconstruct the routed role sequence from a pattern match signature."""
+    matched = {
+        pattern
+        for pattern, is_match in zip(patterns, signature)
+        if is_match
+    }
+    route: list[tuple[str, bool]] = []
+    for role in roles:
+        if role.paths is not None and any(
+            path in matched for path in role.paths
+        ):
+            route.append((role.name, role.terminating))
+            if role.terminating:
+                break
+    return tuple(route)
+
+
+def _routing_witness(
+    before: Delegations | None,
+    after: Delegations | None,
+    allowed_paths: tuple[str, ...],
+) -> str | None:
+    """Find the shortest target path whose valid candidate sequence differs
+    between ``before`` and ``after`` and that is not matched by any pattern in
+    ``allowed_paths``.
+
+    The search explores the glob pattern languages as product automata: every
+    difference in the routing functions is reachable through a finite set of
+    pattern equivalence classes, so target paths are never enumerated blindly.
+
+    The allowed path patterns are part of the product automata as well. As a
+    result each product state fully determines both the delegated routing and
+    whether a representative path is allowed: one canonical segment per state
+    is then sufficient even when a routing pattern and an allowed pattern
+    distinguish different strings.
+
+    Returns the lexicographically smallest witness among the shortest ones, or
+    None if there is no out-of-scope routing change.
+    """
+    before_roles = (
+        list(before.roles.values())
+        if before is not None and before.roles is not None
+        else []
+    )
+    after_roles = (
+        list(after.roles.values())
+        if after is not None and after.roles is not None
+        else []
+    )
+
+    # All patterns that influence either routing function or the allowed path
+    # decision. Every routing change is observable on a path generated from one
+    # of these patterns.
+    all_patterns: set[str] = set()
+    for role in (*before_roles, *after_roles):
+        if role.paths is not None:
+            all_patterns.update(role.paths)
+    all_patterns.update(allowed_paths)
+
+    # Patterns are segment based: only paths with the same number of segments
+    # can be matched by the same patterns. Group patterns by segment count but
+    # evaluate the resulting witnesses together: the required witness is the
+    # shortest full target path across all segment counts, not the witness in
+    # the smallest segment count.
+    patterns_by_length: dict[int, list[str]] = {}
+    for pattern in all_patterns:
+        patterns_by_length.setdefault(
+            pattern.count("/") + 1, []
+        ).append(pattern)
+
+    allowed_set = set(allowed_paths)
+    witnesses: list[str] = []
+    for depth in sorted(patterns_by_length):
+        patterns = sorted(patterns_by_length[depth])
+        allowed_at_depth = [
+            pattern for pattern in patterns if pattern in allowed_set
+        ]
+
+        witness = _witness_for_length(
+            depth,
+            patterns,
+            allowed_at_depth,
+            before_roles,
+            after_roles,
+        )
+        if witness is not None:
+            witnesses.append(witness)
+
+    if not witnesses:
+        return None
+    # Shortest full path first, then ASCII lexicographic order.
+    witness = sorted(witnesses, key=lambda path: (len(path), path))[0]
+    # The search only builds paths from the validated target path character
+    # set; assert the result is a canonical target path.
+    _validate_target_path(witness)
+    return witness
+
+
+def _witness_for_length(
+    depth: int,
+    patterns: list[str],
+    allowed_patterns: list[str],
+    before_roles: list[DelegatedRole],
+    after_roles: list[DelegatedRole],
+) -> str | None:
+    """Search for a routing-change witness among paths with ``depth``
+    segments.
+
+    ``patterns`` contains both the routing glob patterns and the allowed path
+    patterns for this segment count. The product automaton therefore tracks
+    routing and allowed-pattern matching together, so a canonical segment per
+    product state preserves both kinds of matching behavior.
+
+    For every segment position a BFS over the product automata enumerates every
+    reachable product DFA state and records the shortest, lexicographically
+    smallest non-empty segment reaching it. Target paths are combinations of
+    one state per position, ordered by full canonical path (shortest first,
+    then lexicographically). The finite product DFA state space makes the
+    search terminate without enumerating the infinite target path space.
+    """
+    globs = [
+        [
+            _SegmentGlob(pattern.split("/")[position])
+            for pattern in patterns
+        ]
+        for position in range(depth)
+    ]
+    alphabets = [
+        _segment_alphabet(
+            [pattern.split("/")[position] for pattern in patterns]
+        )
+        for position in range(depth)
+    ]
+    allowed_indices = {
+        patterns.index(pattern) for pattern in allowed_patterns
+    }
+
+    # Per position: canonical (shortest, lex-minimal) non-empty segment for
+    # every reachable product state.
+    canonical_per_position: list[
+        dict[tuple[frozenset[int], ...], str]
+    ] = [
+        _canonical_segments(globs[position], alphabets[position])
+        for position in range(depth)
+    ]
+
+    state_lists = [
+        list(canonical.keys()) for canonical in canonical_per_position
+    ]
+    combinations: list[tuple[tuple[frozenset[int], ...], ...]] = [()]
+    for states in state_lists:
+        combinations = [
+            (*prefix, state)
+            for prefix in combinations
+            for state in states
+        ]
+
+    def canonical_path(
+        chosen: tuple[tuple[frozenset[int], ...], ...]
+    ) -> str:
+        return "/".join(
+            canonical_per_position[position][chosen[position]]
+            for position in range(depth)
+        )
+
+    # Shortest full path first, then ASCII lexicographic order.
+    ordered = sorted(
+        combinations,
+        key=lambda chosen: (
+            len(canonical_path(chosen)),
+            canonical_path(chosen),
+        ),
+    )
+
+    for chosen in ordered:
+        path = canonical_path(chosen)
+        signature = tuple(
+            all(
+                globs[seg_position][idx].accepts(chosen[seg_position][idx])
+                for seg_position in range(depth)
+            )
+            for idx in range(len(patterns))
+        )
+
+        # Allowed patterns match by segments as well: a pattern accepts the
+        # path only if it accepts every segment.
+        allowed = any(
+            all(
+                globs[seg_position][idx].accepts(
+                    chosen[seg_position][idx]
+                )
+                for seg_position in range(depth)
+            )
+            for idx in allowed_indices
+        )
+        if allowed:
+            continue
+
+        if _route_from_signature(
+            before_roles, patterns, signature
+        ) != _route_from_signature(after_roles, patterns, signature):
+            return path
+
+    return None
+
+
+def _canonical_segments(
+    globs: list[_SegmentGlob],
+    alphabet: list[str],
+) -> dict[tuple[frozenset[int], ...], str]:
+    """Map every reachable product DFA state to its canonical segment.
+
+    BFS over non-empty segment strings with the ASCII ordered reduced
+    alphabet. The first segment reaching a product state is the shortest and
+    lexicographically smallest one, so it is recorded as the canonical
+    representative. The finite product state space makes the BFS terminate even
+    for patterns containing "*".
+    """
+    start = tuple(glob.start for glob in globs)
+
+    # Seed with one-character transitions so that every recorded segment is
+    # non-empty.
+    queue: list[tuple[str, tuple[frozenset[int], ...]]] = []
+    seen: set[tuple[frozenset[int], ...]] = set()
+    for char in alphabet:
+        state = tuple(
+            globs[idx].transition(start[idx], char)
+            for idx in range(len(globs))
+        )
+        if state not in seen:
+            seen.add(state)
+            queue.append((char, state))
+
+    canonical: dict[tuple[frozenset[int], ...], str] = {}
+
+    while queue:
+        segment, state = queue.pop(0)
+        if state not in canonical:
+            canonical[state] = segment
+
+        for char in alphabet:
+            next_state = tuple(
+                globs[idx].transition(state[idx], char)
+                for idx in range(len(globs))
+            )
+            if next_state not in seen:
+                seen.add(next_state)
+                queue.append((f"{segment}{char}", next_state))
+
+    return canonical
 
 
 class Signed(metaclass=abc.ABCMeta):
@@ -1450,6 +1883,109 @@ class Delegations:
             # We consider all succinct_roles as terminating.
             # For more information read TAP 15.
             yield self.succinct_roles.get_role_for_target(target_filepath), True
+
+    def route_for_target(
+        self, target_path: str
+    ) -> tuple[tuple[str, bool], ...]:
+        """Return the delegated role lookup sequence for ``target_path``.
+
+        Roles are considered in declaration order. A role is included when any
+        of its patterns matches the target path. When the first matching
+        terminating role is found it is included and the search stops: roles
+        that would only be visited by backtracking afterwards are omitted.
+
+        Supports explicit ``paths`` delegations, ``path_hash_prefixes``
+        delegations and ``succinct_roles``.
+
+        Args:
+            target_path: URL path to a target file, relative to a base
+                targets URL.
+
+        Returns:
+            Ordered sequence of ``(role name, terminating)`` tuples.
+        """
+        route: list[tuple[str, bool]] = []
+
+        if self.roles is not None:
+            for role in self.roles.values():
+                if role.is_delegated_path(target_path):
+                    route.append((role.name, role.terminating))
+                    if role.terminating:
+                        break
+
+        elif self.succinct_roles is not None:
+            # Succinct roles are all considered terminating (see TAP 15).
+            route.append(
+                (
+                    self.succinct_roles.get_role_for_target(target_path),
+                    True,
+                )
+            )
+
+        return tuple(route)
+
+    def routing_change(
+        self,
+        before: Delegations | None,
+        allowed_paths: tuple[str, ...] = (),
+    ) -> str | None:
+        """Compare the routing of these delegations with ``before``.
+
+        The comparison is limited to explicit ``paths`` delegations: target
+        routing is described solely by the declared glob patterns. If either
+        delegation uses ``path_hash_prefixes`` or ``succinct_roles``, the
+        routing cannot be compared and ``ValueError`` is raised.
+
+        ``before`` describes the previously published delegations. ``None`` is
+        treated as an empty delegation (an empty sequence of delegated roles).
+
+        A target path is considered changed when its valid candidate role
+        sequence (as returned by ``route_for_target()``) differs between the
+        two delegations. Changed paths matched by any pattern in
+        ``allowed_paths`` are expected changes and are ignored.
+
+        The pattern languages are explored as finite automata instead of
+        enumerating target paths: every possible routing change is reached
+        through a finite set of pattern equivalence classes, including changes
+        on paths where no target file exists.
+
+        Args:
+            before: The previously published ``Delegations`` or ``None`` when
+                the top-level targets role had no delegations.
+            allowed_paths: Glob path patterns. A routing change whose witness
+                path matches any of these patterns is allowed.
+
+        Raises:
+            ValueError: Invalid path patterns, or either delegation uses
+                ``path_hash_prefixes`` or ``succinct_roles``.
+
+        Returns:
+            The shortest target path witnessing an out-of-scope routing change
+            (the lexicographically smallest one when several have the same
+            length), or ``None`` when no such path exists.
+        """
+        for delegations in (before, self):
+            if delegations is None:
+                continue
+            if delegations.succinct_roles is not None:
+                raise ValueError(
+                    "Routing changes cannot be compared for succinct roles"
+                )
+            if delegations.roles is not None:
+                for role in delegations.roles.values():
+                    if role.path_hash_prefixes is not None:
+                        raise ValueError(
+                            "Routing changes cannot be compared for "
+                            "path_hash_prefixes delegations"
+                        )
+                    if role.paths is not None:
+                        for pattern in role.paths:
+                            _validate_path_pattern(pattern)
+
+        for pattern in allowed_paths:
+            _validate_path_pattern(pattern)
+
+        return _routing_witness(before, self, tuple(allowed_paths))
 
 
 class TargetFile(BaseFile):

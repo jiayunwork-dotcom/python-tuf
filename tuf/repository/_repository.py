@@ -11,8 +11,12 @@ from contextlib import contextmanager, suppress
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
-from tuf.api.exceptions import UnsignedMetadataError
+from tuf.api.exceptions import (
+    RoutingChangeError,
+    UnsignedMetadataError,
+)
 from tuf.api.metadata import (
+    Delegations,
     Metadata,
     MetaFile,
     Root,
@@ -171,8 +175,47 @@ class Repository(ABC):
             raise AssertionError("Unexpected targets type")
         return targets
 
+    def _check_routing_guard(
+        self,
+        before: Delegations | None,
+        allowed_paths: tuple[str, ...],
+    ) -> None:
+        """Validate the current top-level targets delegations against the
+        previously published ``before`` delegations.
+
+        Raises ``RoutingChangeError`` with a witness path in its ``path``
+        attribute when the target routing changes outside ``allowed_paths``.
+        Raises ``ValueError`` when the targets version intended for the
+        snapshot does not match the inspected targets version.
+        """
+        targets = self.targets()
+        current = targets.delegations
+
+        targets_meta = self.targets_infos[f"{Targets.type}.json"]
+        if targets_meta.version != targets.version:
+            raise ValueError(
+                "Snapshot targets.json version does not match the "
+                "inspected targets metadata version"
+            )
+
+        if current is not None:
+            witness = current.routing_change(before, tuple(allowed_paths))
+        elif before is not None:
+            # No delegations currently: compare as an empty delegation so that
+            # removing all previous delegations is also detected.
+            witness = Delegations({}, {}).routing_change(
+                before, tuple(allowed_paths)
+            )
+        else:
+            witness = None
+
+        if witness is not None:
+            raise RoutingChangeError(witness)
+
     def do_snapshot(
-        self, force: bool = False
+        self,
+        force: bool = False,
+        route_guard: tuple[Delegations | None, tuple[str, ...]] | None = None,
     ) -> tuple[bool, dict[str, MetaFile]]:
         """Update snapshot meta information
 
@@ -182,11 +225,37 @@ class Repository(ABC):
         Arguments:
             force: should new snapshot version be created even if meta
                 information would not change?
+            route_guard: optional routing change protection as a tuple of
+                ``(before, allowed_paths)`` where ``before`` is the delegations
+                of the previously published top-level targets role (``None``
+                if there were no delegations) and ``allowed_paths`` is a tuple
+                of glob path patterns whose routing changes are expected.
+                When set, the current top-level targets delegations are
+                compared with ``before`` before a new snapshot is written:
+                any routing change outside ``allowed_paths`` raises
+                ``RoutingChangeError`` and no snapshot is written, even with
+                ``force=True``. Only explicit ``paths`` delegations can be
+                compared. The targets.json version in the new snapshot must
+                match the version of the inspected targets metadata.
 
         Returns: Tuple of
             - True if snapshot was created, False if not
             - MetaFiles for targets versions removed from snapshot meta
+
+        Raises:
+            RoutingChangeError: An out-of-scope delegation routing change was
+                detected. The witness path is available in the exception's
+                ``path`` attribute.
+            ValueError: The guard cannot compare the delegations, or the
+                targets version intended for the snapshot does not match the
+                inspected targets version.
         """
+
+        # Routing change protection runs before any metadata is edited so that
+        # a failed guard never results in a new snapshot version.
+        if route_guard is not None:
+            before, allowed_paths = route_guard
+            self._check_routing_guard(before, tuple(allowed_paths))
 
         # Snapshot update is needed if
         # * any targets files are not yet in snapshot or

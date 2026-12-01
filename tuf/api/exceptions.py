@@ -43,6 +43,26 @@ class LengthOrHashMismatchError(RepositoryError):
     """An error while checking the length and hash values of an object."""
 
 
+class RoutingChangeError(RepositoryError):
+    """An error about an unexpected change in target delegation routing.
+
+    Raised by repository publishing when the delegations of the top-level
+    targets role route a target path differently than before, outside of the
+    explicitly allowed target paths.
+
+    Attributes:
+        path: A target path that serves as evidence of the out-of-scope
+            routing change. The path is chosen to be as short as possible and,
+            among paths of equal length, lexicographically smallest.
+    """
+
+    def __init__(self, path: str):
+        super().__init__(
+            f"Target delegation routing changed outside allowed paths: {path}"
+        )
+        self.path = path
+
+
 #### Download Errors ####
 
 

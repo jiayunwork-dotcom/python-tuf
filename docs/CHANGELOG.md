@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Added
+
+* api: `Delegations.route_for_target()` returns the ordered
+  `(role name, terminating)` candidate sequence for a target path, stopping at
+  the first matching terminating role
+* api: `Delegations.routing_change(before, allowed_paths=())` compares the
+  explicit `paths` delegations with a previous version and returns the shortest
+  lexicographically smallest target path whose candidate sequence changed
+  outside the allowed patterns, or `None`. Paths are explored as glob pattern
+  automata instead of being enumerated. `path_hash_prefixes` and
+  `succinct_roles` raise `ValueError`
+* api: new `RoutingChangeError` exposes the witness path in its `path`
+  attribute
+* repository: `Repository.do_snapshot()` accepts an optional
+  `route_guard=(before, allowed_paths)` that rejects out-of-scope delegation
+  routing changes before a snapshot is written
+
+### Changed
+
+* ngclient: `Updater.get_targetinfo()` now uses
+  `Delegations.route_for_target()` so that roles truncated by a terminating
+  delegation are not part of the lookup
+
 ## v6.0.0
 
 This release is not strictly speaking an API break from 5.1 but it does contain some

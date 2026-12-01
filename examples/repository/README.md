@@ -23,3 +23,26 @@ This TUF Repository Application Example has the following features:
 Your repository is now running and is accessible on localhost, See e.g.
 http://127.0.0.1:8001/metadata/1.root.json. The
 [client example](../client/README.md) uses this address by default.
+
+### Publishing with a routing guard
+
+Before publishing an update you may want to confirm that the top-level
+targets delegations only change inside a planned set of target paths,
+including paths that do not yet contain any target file. Pass
+`route_guard=(before, allowed_paths)` to `Repository.do_snapshot()`: an
+out-of-scope routing change raises `RoutingChangeError` (with the shortest
+witness path in its `path` attribute) and no snapshot is written, even with
+`force=True`.
+
+```python
+from tuf.api.exceptions import RoutingChangeError
+
+before = repo.targets().delegations  # previously published delegations
+try:
+    repo.do_snapshot(route_guard=(before, ("projects/*",)))
+except RoutingChangeError as error:
+    print(f"unexpected routing change at {error.path}")
+```
+
+`route_guard_example.py` contains a complete, runnable example that shows both
+an accepted and a rejected publishing attempt.

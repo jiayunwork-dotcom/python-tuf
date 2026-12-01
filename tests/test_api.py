@@ -1123,6 +1123,189 @@ class TestMetadata(unittest.TestCase):
                 targets.get_delegated_role(f"prefix-{i:0x}"), role2
             )
 
+    def test_route_for_target_order(self) -> None:
+        # Roles are returned in declaration order when any pattern matches.
+        roles = {
+            "a": DelegatedRole("a", [], 1, False, ["foo/*"]),
+            "b": DelegatedRole("b", [], 1, False, ["foo/bar", "other/*"]),
+            "c": DelegatedRole("c", [], 1, False, ["foo/baz"]),
+        }
+        delegations = Delegations({}, roles)
+
+        self.assertEqual(
+            delegations.route_for_target("foo/bar"),
+            (("a", False), ("b", False)),
+        )
+        self.assertEqual(
+            delegations.route_for_target("foo/baz"),
+            (("a", False), ("c", False)),
+        )
+        self.assertEqual(delegations.route_for_target("other/x"), (("b", False),))
+        self.assertEqual(delegations.route_for_target("unmatched"), ())
+
+    def test_route_for_target_terminating(self) -> None:
+        # The first matching terminating role is included and later roles are
+        # omitted (they would only be reached through backtracking).
+        roles = {
+            "a": DelegatedRole("a", [], 1, False, ["*"]),
+            "b": DelegatedRole("b", [], 1, True, ["x"]),
+            "c": DelegatedRole("c", [], 1, False, ["x"]),
+        }
+        delegations = Delegations({}, roles)
+
+        self.assertEqual(
+            delegations.route_for_target("x"),
+            (("a", False), ("b", True)),
+        )
+        # A non terminating role before the terminating one is still listed.
+        self.assertEqual(
+            delegations.route_for_target("y"),
+            (("a", False),),
+        )
+
+    def test_route_for_target_hash_prefixes(self) -> None:
+        role = DelegatedRole(
+            "hashed", [], 1, False, None, ["927b0ecf9"]
+        )
+        delegations = Delegations({}, {"hashed": role})
+        # sha256 of "a/path" starts with 927b0ecf9
+        self.assertEqual(
+            delegations.route_for_target("a/path"),
+            (("hashed", False),),
+        )
+        self.assertEqual(delegations.route_for_target("other"), ())
+
+    def test_route_for_target_succinct_roles(self) -> None:
+        succinct = SuccinctRoles([], 1, 3, "bin")
+        delegations = Delegations({}, None, succinct)
+        expected = succinct.get_role_for_target("some/path")
+        self.assertEqual(
+            delegations.route_for_target("some/path"), ((expected, True),)
+        )
+
+    def test_routing_change_no_change(self) -> None:
+        before = Delegations(
+            {},
+            {
+                "a": DelegatedRole("a", [], 1, False, ["foo/*"]),
+                "b": DelegatedRole("b", [], 1, True, ["x"]),
+            },
+        )
+        after = Delegations(
+            {},
+            {
+                "a": DelegatedRole("a", [], 1, False, ["foo/*"]),
+                "b": DelegatedRole("b", [], 1, True, ["x"]),
+            },
+        )
+        # Identical delegations: no routing change.
+        self.assertIsNone(after.routing_change(before))
+
+    def test_routing_change_none_before_is_empty(self) -> None:
+        # None before is treated as an empty delegation: every new delegation
+        # is a routing change.
+        after = Delegations(
+            {}, {"a": DelegatedRole("a", [], 1, False, ["foo/*"])}
+        )
+        witness = after.routing_change(None)
+        # Shortest matching path has two segments, the witness uses the
+        # smallest available segment character.
+        self.assertEqual(witness, "foo/-")
+        self.assertEqual(after.route_for_target(witness), (("a", False),))
+
+    def test_routing_change_allowed_paths(self) -> None:
+        before = Delegations(
+            {}, {"a": DelegatedRole("a", [], 1, False, ["a*"])}
+        )
+        after = Delegations(
+            {}, {"a": DelegatedRole("a", [], 1, False, ["b*"])}
+        )
+        # The shortest witness path is "a" (only the old delegation matches).
+        self.assertEqual(after.routing_change(before), "a")
+        # Allowing the whole "a*" area still leaves paths newly matched by
+        # "b*": the shortest such witness is "b".
+        self.assertEqual(after.routing_change(before, ("a*",)), "b")
+        # Allowing both pattern areas covers every routing change.
+        self.assertIsNone(after.routing_change(before, ("a*", "b*")))
+        # Allowing only the literal path "a" leaves the new-area witness "b"
+        # (which is shorter than any remaining old-area witness).
+        self.assertEqual(after.routing_change(before, ("a",)), "b")
+
+    def test_routing_change_shortest_and_lexicographic(self) -> None:
+        before = Delegations({}, {})
+        after = Delegations(
+            {},
+            {
+                "a": DelegatedRole("a", [], 1, False, ["zzz"]),
+                "b": DelegatedRole("b", [], 1, False, ["m"]),
+            },
+        )
+        # Both "m" (length 1) and "zzz" (length 3) are witnesses: shortest wins.
+        self.assertEqual(after.routing_change(before), "m")
+
+        after2 = Delegations(
+            {},
+            {
+                "a": DelegatedRole("a", [], 1, False, ["b"]),
+                "b": DelegatedRole("b", [], 1, False, ["a"]),
+            },
+        )
+        # Same length: ASCII lexicographically smallest wins.
+        self.assertEqual(after2.routing_change(before), "a")
+
+    def test_routing_change_terminating_truncation(self) -> None:
+        # Adding a terminating role changes the candidate sequence for the
+        # paths it matches, even though a non terminating role already matched.
+        before = Delegations(
+            {}, {"a": DelegatedRole("a", [], 1, False, ["*"])}
+        )
+        after = Delegations(
+            {},
+            {
+                "a": DelegatedRole("a", [], 1, False, ["*"]),
+                "b": DelegatedRole("b", [], 1, True, ["x"]),
+            },
+        )
+        self.assertEqual(after.routing_change(before), "x")
+
+    def test_routing_change_removed_delegation(self) -> None:
+        # Removing all delegations is also a routing change.
+        before = Delegations(
+            {}, {"a": DelegatedRole("a", [], 1, False, ["foo/*"])}
+        )
+        after = Delegations({}, {})
+        witness = after.routing_change(before)
+        self.assertEqual(witness, "foo/-")
+
+    def test_routing_change_invalid_patterns(self) -> None:
+        for invalid in ["", "a//b", "A/b", "a b", "a/..", "../x", "a/"]:
+            delegations = Delegations(
+                {},
+                {"r": DelegatedRole("r", [], 1, False, [invalid])},
+            )
+            with self.assertRaises(ValueError, msg=invalid):
+                delegations.routing_change(None)
+
+        with self.assertRaises(ValueError):
+            Delegations(
+                {}, {"r": DelegatedRole("r", [], 1, False, ["a"])}
+            ).routing_change(None, ("Uppercase",))
+
+    def test_routing_change_rejects_hash_prefixes(self) -> None:
+        delegations = Delegations(
+            {},
+            {"r": DelegatedRole("r", [], 1, False, None, ["ab"])},
+        )
+        with self.assertRaises(ValueError):
+            delegations.routing_change(None)
+
+    def test_routing_change_rejects_succinct_roles(self) -> None:
+        delegations = Delegations(
+            {}, None, SuccinctRoles([], 1, 4, "bin")
+        )
+        with self.assertRaises(ValueError):
+            delegations.routing_change(None)
+
 
 class TestSimpleEnvelope(unittest.TestCase):
     """Tests for public API in 'tuf/api/dsse.py'."""

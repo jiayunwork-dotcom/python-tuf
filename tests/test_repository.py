@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from securesystemslib.signer import CryptoSigner, Signer
 
 from tests import utils
+from tuf.api.exceptions import RoutingChangeError
 from tuf.api.metadata import (
     TOP_LEVEL_ROLE_NAMES,
     DelegatedRole,
@@ -186,6 +187,107 @@ class TestRepository(unittest.TestCase):
         snapshot_versions = self.repo.role_cache["snapshot"]
         self.assertEqual(2, len(snapshot_versions))
         self.assertEqual(2, snapshot_versions[-1].signed.version)
+
+    def test_do_snapshot_route_guard_allows_expected_change(self) -> None:
+        # A routing change fully covered by allowed_paths does not block the
+        # snapshot.
+        with self.repo.edit_targets() as targets:
+            role = DelegatedRole("delegated", [], 1, False, ["foo/*"])
+            targets.delegations = Delegations({}, {"delegated": role})
+
+        created, _ = self.repo.do_snapshot(
+            route_guard=(None, ("foo/*",))
+        )
+        self.assertTrue(created)
+        self.assertEqual(
+            2, len(self.repo.role_cache["snapshot"])
+        )
+
+    def test_do_snapshot_route_guard_blocks_unexpected_change(self) -> None:
+        # A routing change outside allowed_paths raises RoutingChangeError and
+        # writes no new snapshot.
+        with self.repo.edit_targets() as targets:
+            role = DelegatedRole("delegated", [], 1, False, ["foo/*"])
+            targets.delegations = Delegations({}, {"delegated": role})
+
+        snapshot_versions_before = len(self.repo.role_cache["snapshot"])
+        with self.assertRaises(RoutingChangeError) as ctx:
+            self.repo.do_snapshot(route_guard=(None, ("other/*",)))
+
+        self.assertTrue(ctx.exception.path)
+        # No new snapshot was written.
+        self.assertEqual(
+            snapshot_versions_before,
+            len(self.repo.role_cache["snapshot"]),
+        )
+
+    def test_do_snapshot_route_guard_force_still_checked(self) -> None:
+        # force=True must not bypass the routing guard.
+        with self.repo.edit_targets() as targets:
+            role = DelegatedRole("delegated", [], 1, False, ["foo/*"])
+            targets.delegations = Delegations({}, {"delegated": role})
+
+        with self.assertRaises(RoutingChangeError):
+            self.repo.do_snapshot(force=True, route_guard=(None, ()))
+        self.assertEqual(1, len(self.repo.role_cache["snapshot"]))
+
+    def test_do_snapshot_route_guard_unchanged_delegations(self) -> None:
+        # When the delegations do not change, the guard passes and a normal
+        # snapshot can still be a no-op.
+        with self.repo.edit_targets() as targets:
+            role = DelegatedRole("delegated", [], 1, False, ["foo/*"])
+            targets.delegations = Delegations({}, {"delegated": role})
+        self.repo.do_snapshot(route_guard=(None, ("foo/*",)))
+
+        created, _ = self.repo.do_snapshot(
+            route_guard=(self.repo.targets().delegations, ())
+        )
+        self.assertFalse(created)
+
+    def test_do_snapshot_route_guard_removed_delegation(self) -> None:
+        # Removing all delegations is a routing change and gets detected.
+        with self.repo.edit_targets() as targets:
+            role = DelegatedRole("delegated", [], 1, False, ["foo/*"])
+            targets.delegations = Delegations({}, {"delegated": role})
+        before = self.repo.targets().delegations
+
+        with self.repo.edit_targets() as targets:
+            targets.delegations = None
+
+        with self.assertRaises(RoutingChangeError):
+            self.repo.do_snapshot(route_guard=(before, ()))
+
+    def test_do_snapshot_route_guard_version_mismatch(self) -> None:
+        # The targets.json version intended for the snapshot must match the
+        # inspected targets version.
+        with self.repo.edit_targets() as targets:
+            role = DelegatedRole("delegated", [], 1, False, ["foo/*"])
+            targets.delegations = Delegations({}, {"delegated": role})
+
+        # Tamper with the targets info version so it no longer matches.
+        self.repo.targets_infos["targets.json"].version += 1
+        with self.assertRaises(ValueError):
+            self.repo.do_snapshot(route_guard=(None, ("foo/*",)))
+        self.assertEqual(1, len(self.repo.role_cache["snapshot"]))
+
+    def test_do_snapshot_route_guard_rejects_hash_prefixes(self) -> None:
+        with self.repo.edit_targets() as targets:
+            role = DelegatedRole(
+                "delegated", [], 1, False, None, ["ab"]
+            )
+            targets.delegations = Delegations({}, {"delegated": role})
+
+        with self.assertRaises(ValueError):
+            self.repo.do_snapshot(route_guard=(None, ()))
+
+    def test_do_snapshot_without_route_guard_unchanged(self) -> None:
+        # Publishing without the guard behaves exactly as before.
+        with self.repo.edit_targets() as targets:
+            role = DelegatedRole("delegated", [], 1, False, ["foo/*"])
+            targets.delegations = Delegations({}, {"delegated": role})
+
+        created, _ = self.repo.do_snapshot()
+        self.assertTrue(created)
 
     def test_do_snapshot_after_snapshot_key_change(self) -> None:
         # change snapshot signing keys

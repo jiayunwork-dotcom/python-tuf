@@ -539,7 +539,7 @@ class Updater:
                 for (
                     child_name,
                     terminating,
-                ) in targets.delegations.get_roles_for_target(target_filepath):
+                ) in targets.delegations.route_for_target(target_filepath):
                     logger.debug("Adding child role %s", child_name)
                     child_roles_to_visit.append((child_name, role_name))
                     if terminating:
