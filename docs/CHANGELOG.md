@@ -18,6 +18,12 @@
 * repository: `Repository.do_snapshot()` accepts an optional
   `route_guard=(before, allowed_paths)` that rejects out-of-scope delegation
   routing changes before a snapshot is written
+* ngclient: `Updater.audit_delegation_keys()` reports, per revoked delegated
+  signing keyid, whether the target found by a normal lookup is unchanged
+  (`"same"`), no longer found (`"missing"`) or found with different length or
+  hashes (`"changed"`). The audit uses the refreshed trusted snapshot, performs
+  no downloads of targets and never modifies the local metadata cache or the
+  `Updater` trust state
 
 ### Changed
 

@@ -58,20 +58,63 @@ import logging
 import os
 import shutil
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from urllib import parse
 
 from tuf.api import exceptions
-from tuf.api.metadata import Root, Snapshot, TargetFile, Targets, Timestamp
+from tuf.api.metadata import (
+    Metadata,
+    Root,
+    Snapshot,
+    TargetFile,
+    Targets,
+    Timestamp,
+)
 from tuf.ngclient._internal.trusted_metadata_set import TrustedMetadataSet
 from tuf.ngclient.config import EnvelopeType, UpdaterConfig
 from tuf.ngclient.urllib3_fetcher import Urllib3Fetcher
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from securesystemslib.signer import Signature
+
+    from tuf.api.metadata import VerificationResult
     from tuf.ngclient.fetcher import FetcherInterface
 
 logger = logging.getLogger(__name__)
+
+_AUDIT_MAX_KEYIDS = 32
+
+
+@dataclass
+class _AuditRoleData:
+    """Delegated role metadata loaded during an audit (never persisted)."""
+
+    targets: Targets
+    signed_bytes: bytes
+    signatures: dict[str, Signature]
+
+
+class _AuditCache:
+    """Caches that are shared by all simulations of a single audit.
+
+    The caches guarantee that a role is downloaded at most once and that a
+    signature is verified at most once per delegation edge and candidate
+    metadata during the audit.
+    """
+
+    def __init__(self) -> None:
+        # role name -> metadata loaded from local cache, None if unusable
+        self.local: dict[str, _AuditRoleData | None] = {}
+        # role name -> metadata downloaded from the repository
+        self.remote: dict[str, _AuditRoleData] = {}
+        # (role name, delegator name) -> {signed bytes: verification result}
+        self.verifications: dict[
+            tuple[str, str], dict[bytes, VerificationResult]
+        ] = {}
 
 
 class Updater:
@@ -208,6 +251,97 @@ class Updater:
         if Targets.type not in self._trusted_set:
             self.refresh()
         return self._preorder_depth_first_walk(target_path)
+
+    def audit_delegation_keys(
+        self, target_path: str, keyids: list[str]
+    ) -> dict[str, str]:
+        """Audit finding ``target_path`` if delegated signing keys are revoked.
+
+        For each keyid in ``keyids`` a separate simulation is run: the key is
+        removed from every delegation that lists it as a signing key. Delegated
+        metadata that was already verified with that key has the verified
+        signature removed, and is re-verified against the original threshold.
+        Metadata that no longer meets its threshold (or is no longer reachable
+        at all) cannot participate in the target lookup.
+
+        The lookup otherwise follows the same path matching, delegation order,
+        terminating role and cycle rules as ``get_targetinfo()``. A delegation
+        edge that can no longer be taken is simply skipped instead of cutting
+        the search short, and a role reachable through a new delegator is
+        treated as a new edge. Only JSON metadata is supported.
+
+        The results compare the target found in a revocation simulation to the
+        target found without any revocations:
+
+        * ``"missing"``: no target with ``target_path`` is found
+        * ``"same"``: target is found with identical length and hashes
+        * ``"changed"``: target is found but length or hashes differ
+
+        ``refresh()`` must have been called successfully before this method. A
+        fresh set of ``max_delegations`` delegation edges is available for the
+        baseline and for each simulation. The audit never modifies the local
+        metadata cache, the trusted metadata of this ``Updater`` instance, or
+        downloads target files.
+
+        Args:
+            target_path: `path-relative-URL string
+                <https://url.spec.whatwg.org/#path-relative-url-string>`_
+                that uniquely identifies the target within the repository.
+            keyids: Delegated signing key identifiers to audit. At most 32
+                unique non-empty strings.
+
+        Raises:
+            ValueError: ``refresh()`` has not been successfully called, the
+                arguments are invalid, the metadata format is not supported, or
+                no target is found without revocations.
+            RepositoryError: Metadata required for the audit is missing, or
+                fails signature, version, expiry or integrity verification. The
+                concrete exception is the same one a normal target lookup
+                raises for the same metadata.
+            DownloadError: Download of a metadata file failed in some way.
+
+        Returns:
+            Dictionary mapping each keyid to ``"same"``, ``"missing"`` or
+            ``"changed"``.
+        """
+        if Targets.type not in self._trusted_set:
+            raise ValueError("refresh() must be called before auditing")
+        self._validate_audit_args(target_path, keyids)
+        if self.config.envelope_type is not EnvelopeType.METADATA:
+            raise ValueError("Only JSON metadata is supported")
+
+        cache = _AuditCache()
+
+        baseline = self._audit_lookup(target_path, None, cache)
+        if baseline is None:
+            raise ValueError(
+                f"Target {target_path!r} is not found without revocations"
+            )
+
+        result: dict[str, str] = {}
+        for keyid in keyids:
+            target = self._audit_lookup(target_path, keyid, cache)
+            result[keyid] = _audit_classify(baseline, target)
+
+        return result
+
+    @staticmethod
+    def _validate_audit_args(target_path: str, keyids: list[str]) -> None:
+        """Validate ``audit_delegation_keys()`` arguments."""
+        if not isinstance(target_path, str) or not target_path:
+            raise ValueError("target_path must be a non-empty string")
+
+        if not isinstance(keyids, list):
+            raise ValueError("keyids must be a list of strings")
+        if len(keyids) > _AUDIT_MAX_KEYIDS:
+            raise ValueError(
+                f"At most {_AUDIT_MAX_KEYIDS} keyids can be audited"
+            )
+        for keyid in keyids:
+            if not isinstance(keyid, str) or not keyid:
+                raise ValueError("keyids must be non-empty strings")
+        if len(set(keyids)) != len(keyids):
+            raise ValueError("keyids must not contain duplicates")
 
     def find_cached_target(
         self,
@@ -561,6 +695,304 @@ class Updater:
 
         # If this point is reached then target is not found, return None
         return None
+
+    def _audit_lookup(
+        self,
+        target_path: str,
+        revoked_keyid: str | None,
+        cache: _AuditCache,
+    ) -> TargetFile | None:
+        """Run one revocation simulation of the target lookup.
+
+        ``revoked_keyid`` is the key simulated as revoked (``None`` for the
+        baseline lookup). All metadata comes from ``cache`` or from the same
+        trusted snapshot the normal lookup uses: nothing is written to disk or
+        to the trusted metadata set.
+        """
+
+        # Delegation edges still to be interrogated: delegated role, its
+        # delegator name and metadata, the roles on the current delegation
+        # chain and whether the delegation is terminating.
+        edges_to_visit: list[
+            tuple[str, str, Root | Targets, tuple[str, ...], bool]
+        ] = [(Targets.type, Root.type, self._trusted_set.root, (), False)]
+        # Number of non-top-level edges that have actually been attempted
+        attempts = 0
+
+        while edges_to_visit:
+            role_name, parent_role, parent, ancestors, terminating = (
+                edges_to_visit.pop()
+            )
+
+            # A role that is already on the current chain is skipped. The edge
+            # still terminates the lookup if the delegation is terminating:
+            # it was not invalidated by the revocation.
+            if role_name in ancestors:
+                logger.debug("Skipping visited current role %s", role_name)
+                if terminating:
+                    logger.debug("Not backtracking to other roles")
+                    edges_to_visit.clear()
+                continue
+
+            if role_name == Targets.type:
+                targets = self._trusted_set.targets
+            else:
+                # Each attempted non-top-level edge consumes one of the
+                # max_delegations slots of this simulation.
+                if attempts >= self.config.max_delegations:
+                    logger.debug(
+                        "Allowed at most %d delegations",
+                        self.config.max_delegations,
+                    )
+                    break
+                attempts += 1
+                delegated = self._audit_role_targets(
+                    role_name, parent_role, parent, revoked_keyid, cache
+                )
+                # The delegation was invalidated by the revocation: skip the
+                # edge without truncating backtracking.
+                if delegated is None:
+                    continue
+                targets = delegated
+
+            target = targets.targets.get(target_path)
+            if target is not None:
+                logger.debug("Found target in current role %s", role_name)
+                return target
+
+            # A usable terminating delegation truncates backtracking, but its
+            # own children are still visited.
+            if terminating:
+                logger.debug("Not backtracking to other roles")
+                edges_to_visit.clear()
+
+            edges_to_visit.extend(
+                self._audit_child_edges(
+                    targets, role_name, ancestors, target_path, revoked_keyid
+                )
+            )
+
+        return None
+
+    def _audit_role_targets(
+        self,
+        role_name: str,
+        parent_role: str,
+        parent: Root | Targets,
+        revoked_keyid: str | None,
+        cache: _AuditCache,
+    ) -> Targets | None:
+        """Return role targets, or ``None`` if it does not participate.
+
+        The role does not participate if the revoked key was one of its
+        verified authorization signatures and the remaining signatures no
+        longer reach the original threshold.
+        """
+        targets, result = self._audit_verify_edge(
+            role_name, parent_role, parent, cache
+        )
+        if (
+            revoked_keyid is not None
+            and revoked_keyid in result.signed
+            and len(result.signed) - 1 < result.threshold
+        ):
+            logger.debug("Skipping %s: revoked key was required", role_name)
+            return None
+
+        return targets
+
+    def _audit_child_edges(
+        self,
+        targets: Targets,
+        role_name: str,
+        ancestors: tuple[str, ...],
+        target_path: str,
+        revoked_keyid: str | None,
+    ) -> list[tuple[str, str, Root | Targets, tuple[str, ...], bool]]:
+        """Return the (reversed) child delegation edges to push on the stack."""
+        if targets.delegations is None:
+            return []
+
+        chain = (*ancestors, role_name)
+        child_edges: list[
+            tuple[str, str, Root | Targets, tuple[str, ...], bool]
+        ] = []
+        routes: Iterable[tuple[str, bool]]
+        if revoked_keyid is None:
+            # Without revocations the original routing rules apply: roles
+            # after the first matching terminating delegation are not visited
+            # at all.
+            routes = targets.delegations.route_for_target(target_path)
+        else:
+            # All matching roles are queued: a terminating delegation
+            # invalidated by the revocation must not truncate the search for
+            # the roles that follow it. Whether it terminates is decided when
+            # the child is visited.
+            routes = targets.delegations.get_roles_for_target(target_path)
+
+        for child_name, child_terminating in routes:
+            logger.debug("Adding child role %s", child_name)
+            child_edges.append(
+                (child_name, role_name, targets, chain, child_terminating)
+            )
+            if child_terminating and revoked_keyid is None:
+                logger.debug("Not backtracking to other roles")
+                break
+
+        child_edges.reverse()
+        return child_edges
+
+    def _audit_verify_edge(
+        self,
+        role_name: str,
+        parent_role: str,
+        parent: Root | Targets,
+        cache: _AuditCache,
+    ) -> tuple[Targets, VerificationResult]:
+        """Load and verify delegated metadata for one delegation edge.
+
+        The trusted metadata set is not touched: metadata is read from the
+        local cache and, if that does not verify, downloaded from the
+        repository (once per role) exactly like a normal lookup would.
+        """
+        local = self._audit_local_data(role_name, cache)
+        if local is not None:
+            try:
+                result = self._audit_verification(
+                    role_name, parent_role, parent, local, cache
+                )
+                if not result.verified:
+                    raise exceptions.UnsignedMetadataError(
+                        f"{role_name} was signed by "
+                        f"{len(result.signed)}/{result.threshold} keys"
+                    )
+                self._audit_check_version_and_expiry(role_name, local.targets)
+            except exceptions.RepositoryError as e:
+                logger.debug("Local %s is not valid: %s", role_name, e)
+            else:
+                return local.targets, result
+
+        remote = self._audit_remote_data(role_name, cache)
+        result = self._audit_verification(
+            role_name, parent_role, parent, remote, cache
+        )
+        if not result.verified:
+            raise exceptions.UnsignedMetadataError(
+                f"{role_name} was signed by "
+                f"{len(result.signed)}/{result.threshold} keys"
+            )
+        self._audit_check_version_and_expiry(role_name, remote.targets)
+        return remote.targets, result
+
+    def _audit_check_version_and_expiry(
+        self, role_name: str, targets: Targets
+    ) -> None:
+        """Check delegated role version and expiry like a normal lookup."""
+        metainfo = self._trusted_set.snapshot.meta[f"{role_name}.json"]
+        if targets.version != metainfo.version:
+            raise exceptions.BadVersionNumberError(
+                f"Expected {role_name} v{metainfo.version}, "
+                f"got v{targets.version}."
+            )
+        if targets.is_expired(self._trusted_set.reference_time):
+            raise exceptions.ExpiredMetadataError(f"New {role_name} is expired")
+
+    def _audit_local_data(
+        self, role_name: str, cache: _AuditCache
+    ) -> _AuditRoleData | None:
+        """Return validated local metadata for ``role_name`` without saving."""
+        if role_name in cache.local:
+            return cache.local[role_name]
+
+        try:
+            raw = self._load_local_metadata(role_name)
+            data: _AuditRoleData | None = self._audit_deserialize(
+                role_name, raw
+            )
+        except (OSError, exceptions.RepositoryError) as e:
+            logger.debug("Failed to load local %s: %s", role_name, e)
+            data = None
+
+        cache.local[role_name] = data
+        return data
+
+    def _audit_remote_data(
+        self, role_name: str, cache: _AuditCache
+    ) -> _AuditRoleData:
+        """Download and validate metadata for ``role_name`` at most once."""
+        if role_name not in cache.remote:
+            # Repository errors raise here and are not cached: they abort the
+            # audit, just like they abort a normal lookup.
+            cache.remote[role_name] = self._audit_download(role_name)
+        return cache.remote[role_name]
+
+    def _audit_download(self, role_name: str) -> _AuditRoleData:
+        """Download and validate a delegated role, like ``_load_targets()``."""
+        metainfo = self._trusted_set.snapshot.meta.get(f"{role_name}.json")
+        if metainfo is None:
+            raise exceptions.RepositoryError(
+                f"Role {role_name} was delegated but is not part of snapshot"
+            )
+
+        length = metainfo.length or self.config.targets_max_length
+        version = None
+        if self._trusted_set.root.consistent_snapshot:
+            version = metainfo.version
+
+        raw = self._download_metadata(role_name, length, version)
+        return self._audit_deserialize(role_name, raw)
+
+    def _audit_deserialize(self, role_name: str, raw: bytes) -> _AuditRoleData:
+        """Deserialize role metadata and check its snapshot hashes."""
+        metainfo = self._trusted_set.snapshot.meta.get(f"{role_name}.json")
+        if metainfo is None:
+            raise exceptions.RepositoryError(
+                f"Snapshot does not contain information for '{role_name}'"
+            )
+        metainfo.verify_length_and_hashes(raw)
+
+        md = Metadata.from_bytes(raw)
+        if md.signed.type != Targets.type:
+            raise exceptions.RepositoryError(
+                f"Expected '{Targets.type}', got '{md.signed.type}'"
+            )
+
+        return _AuditRoleData(
+            cast("Targets", md.signed), md.signed_bytes, md.signatures
+        )
+
+    def _audit_verification(
+        self,
+        role_name: str,
+        parent_role: str,
+        parent: Root | Targets,
+        data: _AuditRoleData,
+        cache: _AuditCache,
+    ) -> VerificationResult:
+        """Return signature verification result for one delegation edge.
+
+        Results are cached per edge and metadata source so that each signature
+        on a metadata document is verified at most once for the same edge.
+        """
+        edge_results = cache.verifications.setdefault(
+            (role_name, parent_role), {}
+        )
+        result = edge_results.get(data.signed_bytes)
+        if result is None:
+            result = parent.get_verification_result(
+                role_name, data.signed_bytes, data.signatures
+            )
+            edge_results[data.signed_bytes] = result
+        return result
+
+
+def _audit_classify(baseline: TargetFile, target: TargetFile | None) -> str:
+    """Compare a simulation result against the baseline target."""
+    if target is None:
+        return "missing"
+    if target.length == baseline.length and target.hashes == baseline.hashes:
+        return "same"
+    return "changed"
 
 
 def _ensure_trailing_slash(url: str) -> str:
