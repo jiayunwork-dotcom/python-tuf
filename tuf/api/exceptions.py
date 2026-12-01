@@ -63,6 +63,15 @@ class RoutingChangeError(RepositoryError):
         self.path = path
 
 
+class ConcurrentEditError(RepositoryError):
+    """An error about a metadata edit that was based on a stale version.
+
+    Raised when an edit is published after another commit already advanced
+    the same role. The caller can reopen the role, reapply the changes to
+    the current published version, and try publishing again.
+    """
+
+
 #### Download Errors ####
 
 

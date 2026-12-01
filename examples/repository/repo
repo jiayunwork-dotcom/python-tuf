@@ -15,11 +15,9 @@ import sys
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from time import time
-from typing import Dict, List
+from typing import List
 
 from _simplerepo import SimpleRepository
-
-from tuf.api.serialization.json import JSONSerializer
 
 logger = logging.getLogger(__name__)
 
@@ -74,16 +72,20 @@ class ReqHandler(BaseHTTPRequestHandler):
 
         ver_str, sep, role = ver_and_role.rpartition(".")
         if sep == "":
-            # 0 will lead to list lookup with -1, meaning latest version
-            ver = 0
+            # no version prefix: serve the latest published version
+            version = None
         else:
-            ver = int(ver_str)
+            try:
+                version = int(ver_str)
+            except ValueError:
+                return None
 
-        if role not in repo.role_cache or ver > len(repo.role_cache[role]):
+        try:
+            # Unknown role/version returns None (404); invalid version values
+            # such as 0 or booleans are treated as unknown metadata
+            return repo.metadata_bytes(role, version)
+        except ValueError:
             return None
-
-        # return metadata
-        return repo.role_cache[role][ver - 1].to_bytes(JSONSerializer())
 
     def get_target(self, targetpath: str):
         repo = self.server.repo

@@ -46,3 +46,45 @@ except RoutingChangeError as error:
 
 `route_guard_example.py` contains a complete, runnable example that shows both
 an accepted and a rejected publishing attempt.
+
+### Safe concurrent metadata publishing
+
+Every edit is based on the role version that was published when the edit was
+opened (version 0 for a role that has never been published). A successful
+publish always creates exactly the base version plus one. If another commit
+advanced the role while the edit was open, closing the edit raises
+`tuf.api.exceptions.ConcurrentEditError` and neither stores anything nor
+consumes a version number: the caller can reopen the role, reapply the
+changes and publish again. `AbortEdit`, signing failures and verification
+failures likewise leave the history and version indexes untouched.
+
+```python
+from tuf.api.exceptions import ConcurrentEditError
+
+try:
+    with repo.edit_targets() as targets:
+        targets.targets["path"] = TargetFile.from_data("path", b"data")
+except ConcurrentEditError:
+    # another commit advanced targets: reopen and reapply
+    with repo.edit_targets() as targets:
+        targets.targets["path"] = TargetFile.from_data("path", b"data")
+```
+
+Offline-signed delegated metadata submitted with `submit_role()` shares the
+same version history: it must be exactly the current published version plus
+one. If two publishes race for the same version, the first commit wins and
+the conflicting import returns `False`.
+
+### Reading published metadata bytes
+
+`metadata_bytes(role, version=None)` returns the exact signed bytes that were
+published for a role version. Omitting the version (or passing `None`)
+returns the latest published version, a positive integer returns that
+historical version, an unknown role or version returns `None`, and any other
+version value (including booleans) raises `ValueError`.
+
+```python
+latest = repo.metadata_bytes("targets")          # current version
+first = repo.metadata_bytes("targets", 1)        # historical v1
+assert repo.metadata_bytes("unknown", 1) is None
+```
